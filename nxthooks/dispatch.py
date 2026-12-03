@@ -74,7 +74,7 @@ def _observer_worker() -> None:
 
 def _observe_refusal(name: str, deadline: float | None = None) -> None:
     global _observer_active
-    if not _observer_lock.acquire(blocking=False):
+    if not _observer_lock.acquire(timeout=0.001):
         return
     done = threading.Event()
     try:
