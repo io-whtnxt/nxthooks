@@ -46,6 +46,7 @@ from . import CANONICAL_EVENTS, HARNESSES, __version__
 from .config import hook_policy, load_config, scope_allows
 from .manifest import harness_enabled, load_manifests, matcher_matches, source_path
 from .platform import state_dir
+from .nxtlogs_emit import emit_refusal, MIN_HEADROOM_SECONDS
 
 DEFAULT_TIMEOUT_MS = 5000
 DEFAULT_CONTEXT_MAX_CHARS = 4000
@@ -432,6 +433,12 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
     elif code == 2:
         result["verdict"] = "block"
         result["reason"] = (proc.stderr or "").strip() or f"[{entry['name']}] blocked"
+        if (result["policy"] == "enforce" and os.environ.get("NXTHOOKS_NXTLOGS") == "1"
+                and (deadline is None or deadline - time.monotonic() >= MIN_HEADROOM_SECONDS)):
+            try:
+                emit_refusal(entry["name"])
+            except BaseException:
+                pass
     else:
         result["error"] = (proc.stderr or proc.stdout or f"exit {code}").strip()
         if result["fail"] == "closed":

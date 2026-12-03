@@ -291,8 +291,10 @@ Apache-2.0. See LICENSE and NOTICE.
 
 ### NxtLogs refusal capture
 
-Refusal capture is currently disabled. Dispatch transports wait for process
-completion, and a synchronous optional observer has no enforced latency bound;
-a slow observer could prevent the guard verdict from reaching the harness.
-The `NXTHOOKS_NXTLOGS` setting does not enable capture until a bounded delivery
-mechanism is available. NxtLogs-owned hooks register separately.
+Set `NXTHOOKS_NXTLOGS=1` in the dispatcher's environment to opt in. Enforced
+exit-2 refusals append a bounded, private NxtLogs spool event containing only a
+validated hook name and static refusal metadata. No NxtLogs package is required
+in the dispatcher. Calls are skipped when a supplied deadline has less than
+100 ms remaining; filesystem latency is not hard bounded, and a transport that
+does not supply a deadline cannot be protected by that check. Observer errors
+leave the original veto intact. NxtLogs-owned hooks register separately.
