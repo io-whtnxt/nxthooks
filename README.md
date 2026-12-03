@@ -289,11 +289,10 @@ what makes the lint hook's tests run rather than skip.
 
 Apache-2.0. See LICENSE and NOTICE.
 
-### Optional NxtLogs refusal capture
+### NxtLogs refusal capture
 
-Set `NXTHOOKS_NXTLOGS=1` in the dispatcher's environment to opt in. The same
-Python environment must make NxtLogs and its NxtOS scrubber available. On an
-executed enforce hook's exit 2, NxtHooks asks NxtLogs to record only a static
-refusal and the hook name; it does not send hook output or tool inputs. Missing
-NxtLogs or an emit failure leaves the original veto unchanged. This dispatcher
-observer is not a registered hook; NxtLogs-owned hooks register separately.
+Refusal capture is currently disabled. Dispatch transports wait for process
+completion, and a synchronous optional observer has no enforced latency bound;
+a slow observer could prevent the guard verdict from reaching the harness.
+The `NXTHOOKS_NXTLOGS` setting does not enable capture until a bounded delivery
+mechanism is available. NxtLogs-owned hooks register separately.

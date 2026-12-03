@@ -430,15 +430,6 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
             except json.JSONDecodeError:
                 pass
     elif code == 2:
-        if result["policy"] == "enforce" and os.environ.get("NXTHOOKS_NXTLOGS") == "1":
-            try:
-                import re
-                from nxtlogs import emit
-                name = entry["name"]
-                if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name):
-                    emit("hook-block", "refusal", "Hook refused action", hook=name, severity="warning")
-            except Exception:
-                pass
         result["verdict"] = "block"
         result["reason"] = (proc.stderr or "").strip() or f"[{entry['name']}] blocked"
     else:
