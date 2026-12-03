@@ -72,9 +72,41 @@ def test_unique_ids_and_unwritable_state_fail_open(tmp_path, monkeypatch):
     guard = _hook(tmp_path, 'guard', BLOCK)
     dispatch.run_hook(guard, ENVELOPE)
     dispatch.run_hook(guard, ENVELOPE)
-    lines = next(spool.glob('spool-*.jsonl')).read_text().splitlines()
+    lines = [line for line in next(spool.glob('spool-*.jsonl')).read_text().splitlines() if line.strip()]
     assert len({json.loads(line)['id'] for line in lines}) == 2
     monkeypatch.setenv('NXT_STATE_HOME', str(tmp_path / 'missing' / 'file'))
     (tmp_path / 'missing').mkdir()
     (tmp_path / 'missing' / 'file').write_text('not a directory')
     assert dispatch.run_hook(guard, ENVELOPE)['verdict'] == 'block'
+
+
+def test_stalled_observer_does_not_delay_veto_or_spawn_second(tmp_path, monkeypatch):
+    import threading
+    root(tmp_path, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def stuck(name):
+        calls.append(name)
+        entered.set()
+        release.wait(2)
+    monkeypatch.setattr(dispatch, 'emit_refusal', stuck)
+    try:
+        started = time.monotonic()
+        assert dispatch.run_hook(_hook(tmp_path, 'guard', BLOCK), ENVELOPE)['verdict'] == 'block'
+        assert entered.wait(0.5)
+        assert time.monotonic() - started < 0.5
+        assert dispatch.run_hook(_hook(tmp_path, 'guard2', BLOCK), ENVELOPE)['verdict'] == 'block'
+        assert calls == ['guard']
+    finally:
+        release.set()
+
+
+def test_producer_returns_false_on_io_error_and_unsupported_platform(tmp_path, monkeypatch):
+    from nxthooks import nxtlogs_emit
+    root(tmp_path, monkeypatch)
+    def fail(*args, **kwargs):
+        raise OSError('unwritable')
+    monkeypatch.setattr(nxtlogs_emit, 'state_home', fail)
+    assert nxtlogs_emit.emit_refusal('guard') is False
+    monkeypatch.setattr(nxtlogs_emit.os, 'supports_dir_fd', set())
+    assert nxtlogs_emit.emit_refusal('guard') is False

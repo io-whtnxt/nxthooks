@@ -39,6 +39,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -47,6 +48,30 @@ from .config import hook_policy, load_config, scope_allows
 from .manifest import harness_enabled, load_manifests, matcher_matches, source_path
 from .platform import state_dir
 from .nxtlogs_emit import emit_refusal, MIN_HEADROOM_SECONDS
+
+_observer_lock = threading.Lock()
+
+
+def _observe_refusal(name: str) -> None:
+    if not _observer_lock.acquire(blocking=False):
+        return
+
+    def observe():
+        try:
+            emit_refusal(name)
+        except BaseException:
+            pass
+        finally:
+            _observer_lock.release()
+
+    try:
+        thread = threading.Thread(target=observe, daemon=True)
+        thread.start()
+    except BaseException:
+        _observer_lock.release()
+        return
+    thread.join(0.005)
+
 
 DEFAULT_TIMEOUT_MS = 5000
 DEFAULT_CONTEXT_MAX_CHARS = 4000
@@ -436,7 +461,7 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
         if (result["policy"] == "enforce" and os.environ.get("NXTHOOKS_NXTLOGS") == "1"
                 and (deadline is None or deadline - time.monotonic() >= MIN_HEADROOM_SECONDS)):
             try:
-                emit_refusal(entry["name"])
+                _observe_refusal(entry["name"])
             except BaseException:
                 pass
     else:

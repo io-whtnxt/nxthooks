@@ -295,6 +295,8 @@ Set `NXTHOOKS_NXTLOGS=1` in the dispatcher's environment to opt in. Enforced
 exit-2 refusals append a bounded, private NxtLogs spool event containing only a
 validated hook name and static refusal metadata. No NxtLogs package is required
 in the dispatcher. Calls are skipped when a supplied deadline has less than
-100 ms remaining; filesystem latency is not hard bounded, and a transport that
-does not supply a deadline cannot be protected by that check. Observer errors
-leave the original veto intact. NxtLogs-owned hooks register separately.
+100 ms remaining or another observer is busy. A single-flight daemon thread gets
+a 5 ms join; a stalled or late write may be dropped when the process exits.
+Capture requires POSIX descriptor-relative, no-follow and nonblocking APIs; it
+is skipped when unavailable. Filesystem latency is not hard bounded. Observer
+errors leave the original veto intact. NxtLogs-owned hooks register separately.

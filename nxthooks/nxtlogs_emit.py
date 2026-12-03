@@ -14,13 +14,23 @@ MAX_LINE = 4096
 
 
 def emit_refusal(name: str) -> bool:
+    try:
+        return _emit_refusal(name)
+    except OSError:
+        return False
+
+
+def _emit_refusal(name: str) -> bool:
+    if (os.name != 'posix' or not all(hasattr(os, flag) for flag in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK'))
+            or os.open not in os.supports_dir_fd):
+        return False
     if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', name):
         return False
     now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     event = {'id': base64.urlsafe_b64encode(uuid.uuid4().bytes).decode().rstrip('='),
              'at': now, 'source': 'hook-block', 'kind': 'refusal',
              'title': 'Hook refused action', 'detail': '', 'hook': name, 'severity': 'warning'}
-    line = (json.dumps(event, separators=(',', ':')) + '\n').encode()
+    line = ('\n' + json.dumps(event, separators=(',', ':')) + '\n').encode()
     if len(line) > MAX_LINE:
         return False
     root = state_home() / 'logs' / 'spool'
