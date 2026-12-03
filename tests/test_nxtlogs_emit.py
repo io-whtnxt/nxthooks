@@ -15,13 +15,25 @@ def root(tmp_path, monkeypatch):
     return tmp_path / 'logs' / 'spool'
 
 
+def wait_for_lines(spool, count):
+    until = time.monotonic() + 2
+    while time.monotonic() < until:
+        paths = list(spool.glob('spool-*.jsonl'))
+        if paths:
+            lines = [line for line in paths[0].read_text().splitlines() if line.strip()]
+            if len(lines) >= count:
+                return paths[0], lines
+        time.sleep(0.005)
+    raise AssertionError('spool events did not arrive')
+
+
 def test_real_writer_records_only_safe_metadata(tmp_path, monkeypatch):
     spool = root(tmp_path, monkeypatch)
     hook = _hook(tmp_path, 'guard', "sys.stderr.write('sensitive command'); sys.exit(2)")
     result = dispatch.run_hook(hook, ENVELOPE)
     assert result['verdict'] == 'block' and result['reason'] == 'sensitive command'
-    path = next(spool.glob('spool-*.jsonl'))
-    data = json.loads(path.read_text())
+    path, lines = wait_for_lines(spool, 1)
+    data = json.loads(lines[0])
     assert (data['source'], data['kind'], data['title'], data['hook']) == ('hook-block', 'refusal', 'Hook refused action', 'guard')
     assert 'sensitive command' not in path.read_text()
     assert spool.stat().st_mode & 0o777 == 0o700 and path.stat().st_mode & 0o777 == 0o600
@@ -72,7 +84,7 @@ def test_unique_ids_and_unwritable_state_fail_open(tmp_path, monkeypatch):
     guard = _hook(tmp_path, 'guard', BLOCK)
     dispatch.run_hook(guard, ENVELOPE)
     dispatch.run_hook(guard, ENVELOPE)
-    lines = [line for line in next(spool.glob('spool-*.jsonl')).read_text().splitlines() if line.strip()]
+    _, lines = wait_for_lines(spool, 2)
     assert len({json.loads(line)['id'] for line in lines}) == 2
     monkeypatch.setenv('NXT_STATE_HOME', str(tmp_path / 'missing' / 'file'))
     (tmp_path / 'missing').mkdir()
@@ -99,6 +111,10 @@ def test_stalled_observer_does_not_delay_veto_or_spawn_second(tmp_path, monkeypa
         assert calls == ['guard']
     finally:
         release.set()
+    limit = time.monotonic() + 1
+    while len(calls) < 2 and time.monotonic() < limit:
+        time.sleep(0.001)
+    assert calls == ['guard', 'guard2']
 
 
 def test_producer_returns_false_on_io_error_and_unsupported_platform(tmp_path, monkeypatch):
@@ -110,3 +126,70 @@ def test_producer_returns_false_on_io_error_and_unsupported_platform(tmp_path, m
     assert nxtlogs_emit.emit_refusal('guard') is False
     monkeypatch.setattr(nxtlogs_emit.os, 'supports_dir_fd', set())
     assert nxtlogs_emit.emit_refusal('guard') is False
+
+
+def test_burst_queues_while_writer_is_busy(monkeypatch):
+    import threading
+    entered, release, complete = threading.Event(), threading.Event(), threading.Event()
+    seen = []
+    def writer(name):
+        seen.append(name)
+        if name == 'first':
+            entered.set()
+            release.wait(3)
+        if name == 'third':
+            complete.set()
+    monkeypatch.setattr(dispatch, 'emit_refusal', writer)
+    try:
+        dispatch._observe_refusal('first')
+        assert entered.wait(1)
+        dispatch._observe_refusal('second')
+        dispatch._observe_refusal('third')
+        assert seen == ['first']
+        release.set()
+        assert complete.wait(1)
+        assert seen == ['first', 'second', 'third']
+    finally:
+        release.set()
+
+
+def test_spool_size_and_old_files_are_bounded(tmp_path, monkeypatch):
+    from nxthooks import nxtlogs_emit
+    spool = root(tmp_path, monkeypatch)
+    spool.mkdir(parents=True, mode=0o700)
+    old = spool / 'spool-2020-01-01.jsonl'
+    old.write_text('old')
+    assert nxtlogs_emit.emit_refusal('guard')
+    assert not old.exists()
+    path = next(spool.glob('spool-*.jsonl'))
+    before = path.stat().st_size
+    monkeypatch.setattr(nxtlogs_emit, 'MAX_DAILY_BYTES', before)
+    assert not nxtlogs_emit.emit_refusal('guard')
+    assert path.stat().st_size == before
+
+
+def test_full_queue_drops_excess_without_blocking(monkeypatch):
+    import threading
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    seen = []
+    def writer(name):
+        seen.append(name)
+        if name == 'first':
+            entered.set()
+            release.wait(2)
+        if name == '31':
+            finished.set()
+    monkeypatch.setattr(dispatch, 'emit_refusal', writer)
+    try:
+        dispatch._observe_refusal('first')
+        assert entered.wait(1)
+        for i in range(32):
+            dispatch._observe_refusal(str(i))
+        start = time.monotonic()
+        dispatch._observe_refusal('overflow')
+        assert time.monotonic() - start < 0.1
+        release.set()
+        assert finished.wait(1)
+        assert seen == ['first', *map(str, range(32))]
+    finally:
+        release.set()
