@@ -35,10 +35,12 @@ its turn instead of skipping it.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -46,6 +48,52 @@ from . import CANONICAL_EVENTS, HARNESSES, __version__
 from .config import hook_policy, load_config, scope_allows
 from .manifest import harness_enabled, load_manifests, matcher_matches, source_path
 from .platform import state_dir
+from .nxtlogs_emit import emit_refusal, MIN_HEADROOM_SECONDS
+
+_observer_lock = threading.Lock()
+_observer_queue = deque()
+_observer_active = False
+_OBSERVER_QUEUE_LIMIT = 32
+
+
+def _observer_worker() -> None:
+    global _observer_active
+    while True:
+        with _observer_lock:
+            if not _observer_queue:
+                _observer_active = False
+                return
+            name, done = _observer_queue.popleft()
+        try:
+            emit_refusal(name)
+        except BaseException:
+            pass
+        finally:
+            done.set()
+
+
+def _observe_refusal(name: str, deadline: float | None = None) -> None:
+    global _observer_active
+    if not _observer_lock.acquire(timeout=0.001):
+        return
+    done = threading.Event()
+    try:
+        if len(_observer_queue) >= _OBSERVER_QUEUE_LIMIT:
+            return
+        _observer_queue.append((name, done))
+        if not _observer_active:
+            _observer_active = True
+            try:
+                threading.Thread(target=_observer_worker, daemon=True).start()
+            except BaseException:
+                _observer_active = False
+                _observer_queue.pop()
+                return
+    finally:
+        _observer_lock.release()
+    wait = 0.005 if deadline is None else min(0.005, max(0, deadline - time.monotonic()))
+    done.wait(wait)
+
 
 DEFAULT_TIMEOUT_MS = 5000
 DEFAULT_CONTEXT_MAX_CHARS = 4000
@@ -432,6 +480,12 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
     elif code == 2:
         result["verdict"] = "block"
         result["reason"] = (proc.stderr or "").strip() or f"[{entry['name']}] blocked"
+        if (result["policy"] == "enforce" and os.environ.get("NXTHOOKS_NXTLOGS") == "1"
+                and (deadline is None or deadline - time.monotonic() >= MIN_HEADROOM_SECONDS)):
+            try:
+                _observe_refusal(entry["name"], deadline)
+            except BaseException:
+                pass
     else:
         result["error"] = (proc.stderr or proc.stdout or f"exit {code}").strip()
         if result["fail"] == "closed":

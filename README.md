@@ -288,3 +288,18 @@ what makes the lint hook's tests run rather than skip.
 ## Licence
 
 Apache-2.0. See LICENSE and NOTICE.
+
+### NxtLogs refusal capture
+
+Set `NXTHOOKS_NXTLOGS=1` in the dispatcher's environment to opt in. Enforced
+exit-2 refusals append a bounded, private NxtLogs spool event containing only a
+validated hook name and static refusal metadata. No NxtLogs package is required
+in the dispatcher. Calls are skipped when a supplied deadline has less than
+100 ms remaining or the 32-event in-process queue is full. One daemon worker
+processes the queue; the caller waits at most 5 ms for its own event. A stalled
+or late write may be dropped when the process exits. The spool accepts at most
+4 MiB per UTC day and drops writes when full or another writer holds the file
+lock. Writers remove dated files older than 30 days before appending.
+Capture requires POSIX descriptor-relative, no-follow and nonblocking APIs; it
+is skipped when unavailable. Filesystem latency is not hard bounded. Observer
+errors leave the original veto intact. NxtLogs-owned hooks register separately.
