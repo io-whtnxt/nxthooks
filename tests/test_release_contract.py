@@ -57,7 +57,8 @@ def test_lock_omitted_only_because_the_third_party_set_is_empty():
     for group in PYPROJECT["project"].get("optional-dependencies", {}).values():
         resolved += group
     assert ("lock" in CFG) == bool(resolved)
-    assert "lock" not in CFG and resolved == []
+    assert "lock" in CFG and resolved != []
+    assert (ROOT / CFG["lock"]).is_file()
 
 
 def test_extras_stay_empty():

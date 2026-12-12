@@ -1,0 +1,10 @@
+# Scaffolded by `nxtos-hygiene landing-gate scaffold` from the landing-gate profiles.
+# nxthooks: platform/full owes test, typecheck, build; this repo offers test.
+# Edit freely: `nxtos-hygiene landing-gate audit` checks it still meets the profile.
+version: 1
+commands:
+  preflight:
+  - python3 -m pytest -q
+  changed:
+  - glob: '**/*.py'
+    run: python3 -m pytest -q
