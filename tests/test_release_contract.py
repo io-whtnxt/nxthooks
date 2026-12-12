@@ -52,13 +52,62 @@ def test_smoke_and_package_data():
     assert set(CFG["package_data"]) <= set(pkg_data), "named packages carry the data the freeze collects"
 
 
-def test_lock_omitted_only_because_the_third_party_set_is_empty():
-    resolved = list(PYPROJECT["project"].get("dependencies", []))
-    for group in PYPROJECT["project"].get("optional-dependencies", {}).values():
-        resolved += group
-    assert ("lock" in CFG) == bool(resolved)
-    assert "lock" in CFG and resolved != []
-    assert (ROOT / CFG["lock"]).is_file()
+def _normalised_name(requirement: str) -> str:
+    name = re.match(r"[A-Za-z0-9._-]+", requirement).group(0)
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _pinned_names(path: Path) -> set[str]:
+    """Names a hash-pinned requirements file pins. Every entry must be
+    `name==version` with at least one sha256 hash, and no first-party name:
+    that is the format the freeze installs with `--require-hashes`."""
+    names: dict[str, int] = {}
+    pending: str | None = None
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.endswith("\\"):
+            line = line[:-1].strip()
+        if line.startswith("--hash="):
+            assert pending is not None, f"{path}: --hash before any requirement"
+            digest = line.split("=", 1)[1]
+            assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest), f"{path}: bad hash for {pending}"
+            names[pending] += 1
+            continue
+        assert not line.startswith("-"), f"{path}: {line!r} is not allowed in a pinned file"
+        match = re.fullmatch(r"([A-Za-z0-9._-]+)==[^\s;\\]+(;.*)?", line)
+        assert match, f"{path}: {line!r} is not name==version"
+        pending = _normalised_name(line)
+        assert not pending.startswith("nxt"), f"{path}: {pending} is first-party"
+        names[pending] = 0
+    unhashed = sorted(name for name, count in names.items() if count == 0)
+    assert not unhashed, f"{path}: pinned without a hash: {unhashed}"
+    return set(names)
+
+
+def test_lock_pins_the_shipped_runtime_closure():
+    """`lock` pins what the freeze installs: project dependencies plus the
+    extras the release config selects. Dev extras are test tooling and are
+    never shipped, so they neither require nor satisfy the lock: a runtime
+    dep added without repinning fails here because the lock cannot cover it,
+    and dev tooling pinned in the lock fails because nothing ships it."""
+    optional = PYPROJECT["project"].get("optional-dependencies", {})
+    shipped = list(PYPROJECT["project"].get("dependencies", []))
+    for extra in CFG.get("extras", []):
+        shipped += optional.get(extra, [])
+    if not shipped:
+        if "lock" in CFG:
+            lock_path = ROOT / CFG["lock"]
+            assert lock_path.is_file()
+            assert _pinned_names(lock_path) == set(), "lock pins packages nothing ships"
+        return
+    assert "lock" in CFG, "shipped runtime deps require a pinned lock"
+    lock_path = ROOT / CFG["lock"]
+    assert lock_path.is_file()
+    pinned = _pinned_names(lock_path)
+    missing = {_normalised_name(dep) for dep in shipped} - pinned
+    assert not missing, f"lock does not pin shipped runtime deps: {sorted(missing)}"
 
 
 def test_extras_stay_empty():
