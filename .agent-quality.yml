@@ -1,0 +1,12 @@
+# Scaffolded by `nxtos-hygiene landing-gate scaffold` from the landing-gate profiles.
+# nxthooks: platform/full owes test, typecheck, build; this repo offers test.
+# Edit freely: `nxtos-hygiene landing-gate audit` checks it still meets the profile.
+version: 1
+commands:
+  preflight:
+  # uv provisions the declared dev extra inside the gate tree, so the lint
+  # and release-build tests run instead of silently skipping (T1490 review).
+  - uv run --with-editable '.[dev]' python -m pytest -q
+  changed:
+  - glob: '**/*.py'
+    run: uv run --with-editable '.[dev]' python -m pytest -q

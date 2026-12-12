@@ -23,6 +23,9 @@ classifiers = [
 # reaches outside the standard library.
 dependencies = []
 
+[project.optional-dependencies]
+dev = ["pytest>=8", "build>=1", "ruff>=0.8", "setuptools>=77", "wheel>=0.42"]
+
 [project.urls]
 Source = "https://github.com/io-whtnxt/nxthooks"
 Changelog = "https://github.com/io-whtnxt/nxthooks/blob/main/CHANGELOG.md"
@@ -54,11 +57,13 @@ include = ["nxthooks*"]
 "nxthooks.engines.nxtgrep" = ["patterns/*.conf"]
 
 # Release contract (T1282), read by nxtos scripts/plugin_release.py. `lock`
-# is omitted because the resolved third-party set is empty (standard library
-# only); `extras` stays at its default for the same reason.
+# pins the shipped runtime closure, which stays empty (standard library
+# only); `extras` stays at its default for the same reason. Regenerate with:
+#   uv pip compile --generate-hashes pyproject.toml -o requirements-release.lock
 [tool.nxt-release]
 plugin = "nxthooks"
 bins = ["nxthooks", "nxtlint", "nxthooks-pack"]
+lock = "requirements-release.lock"
 package_data = ["nxthooks", "nxthooks.engines.nxtgrep"]
 smoke = [["--contract"]]
 
