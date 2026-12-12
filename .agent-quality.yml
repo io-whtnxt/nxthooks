@@ -4,7 +4,9 @@
 version: 1
 commands:
   preflight:
-  - python3 -m pytest -q
+  # uv provisions the declared dev extra inside the gate tree, so the lint
+  # and release-build tests run instead of silently skipping (T1490 review).
+  - uv run --with-editable '.[dev]' python -m pytest -q
   changed:
   - glob: '**/*.py'
-    run: python3 -m pytest -q
+    run: uv run --with-editable '.[dev]' python -m pytest -q

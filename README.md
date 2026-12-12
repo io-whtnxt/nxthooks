@@ -278,7 +278,7 @@ which is the claim that matters to you rather than any of the above.
 ## Development
 
 ```sh
-python3 -m venv .venv && .venv/bin/pip install -e . pytest ruff build
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest -q
 ```
 

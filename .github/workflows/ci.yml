@@ -24,11 +24,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      # ruff is not a dependency: NxtLint shells out to it and is silent when
-      # it is absent, which is deliberate. Installing it here is what makes
-      # the lint hook's tests run rather than skip. `build` is for the test
-      # that checks what a wheel actually contains.
-      - run: pip install -e . pytest ruff build
+      # The dev extra carries the test tooling (pytest, ruff, build,
+      # setuptools, wheel); none of it is a runtime dependency. Installing
+      # it here is what makes the lint, wheel and release-build tests run
+      # rather than skip: ruff and the release tooling are silent when absent.
+      - run: pip install -e '.[dev]'
       - run: pytest -q
       # The claim the README makes, exercised rather than asserted: install
       # into a scratch HOME, then confirm the secret scanner refuses a
