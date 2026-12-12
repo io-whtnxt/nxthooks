@@ -89,9 +89,13 @@ def _pinned_names(path: Path) -> set[str]:
 def test_lock_pins_the_shipped_runtime_closure():
     """`lock` pins what the freeze installs: project dependencies plus the
     extras the release config selects. Dev extras are test tooling and are
-    never shipped, so they neither require nor satisfy the lock: a runtime
-    dep added without repinning fails here because the lock cannot cover it,
-    and dev tooling pinned in the lock fails because nothing ships it."""
+    never shipped, so they neither require nor satisfy the lock. A runtime
+    dep added without repinning fails because the lock cannot cover it.
+    When nothing ships, the lock must pin nothing, so dev tooling pinned
+    there fails. When something ships, pinned names may exceed the direct
+    set by transitive deps from the same compile, and that excess is
+    allowed: telling a transitive apart from leaked tooling would need the
+    resolved closure, which this test deliberately does not recompute."""
     optional = PYPROJECT["project"].get("optional-dependencies", {})
     shipped = list(PYPROJECT["project"].get("dependencies", []))
     for extra in CFG.get("extras", []):
