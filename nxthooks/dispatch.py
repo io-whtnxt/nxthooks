@@ -21,7 +21,10 @@ Policy downgrades: an 'advise' hook's block becomes a context note and the
 call proceeds. Capability honesty lives in the adapters, not here.
 
 Order: enforce hooks run before advise hooks, and the first enforce veto ends
-the dispatch (`run_hooks`). --deadline-ms is the transport's own budget: hooks
+the dispatch (`run_hooks`). Without a deadline the enforce guards launch
+together and are collected in run order, so the veto and its message are the
+sequential dispatcher's while the wall time is the slowest guard's, not the
+sum. --deadline-ms is the transport's own budget: hooks
 are cut to fit it, and a selection line ({"selected", "enforce"}) is printed
 before the outcome so a transport that gives up still knows a guard was in play.
 
@@ -382,7 +385,22 @@ def _command_for(src: Path) -> list[str]:
     return [str(src)]
 
 
-def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict:
+def _exec_failed(result: dict, entry: dict, exc: BaseException, started: float) -> dict:
+    result["error"] = f"exec failed: {exc}"
+    result["ms"] = int((time.monotonic() - started) * 1000)
+    if result["fail"] == "closed":
+        result["verdict"] = "block"
+        result["reason"] = f"[{entry['name']}] blocked: {result['error']}"
+    else:
+        result["context"] = [f"[nxthooks] {entry['name']}: {result['error']}"]
+    return result
+
+
+def _launch(entry: dict, envelope: dict, deadline: float | None = None):
+    """Start one hook source; (result, proc, started, timeout_ms, cut_by_deadline).
+
+    proc is None when the result is already final (source missing, exec
+    failed); otherwise the caller collects it with `_collect`."""
     src = source_path(entry)
     started = time.monotonic()
     timeout_ms = int(entry.get("timeout_ms") or DEFAULT_TIMEOUT_MS)
@@ -417,7 +435,7 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
         result["reason"] = f"[{entry['name']}] {result['error']}" if result["verdict"] == "block" else ""
         result["context"] = [] if result["verdict"] == "block" else [f"[nxthooks] {entry['name']}: {result['error']}"]
         result["ms"] = int((time.monotonic() - started) * 1000)
-        return result
+        return result, None, started, timeout_ms, cut_by_deadline
 
     env = dict(os.environ)
     env.update(
@@ -427,15 +445,40 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
         NXTHOOKS_CWD=envelope.get("cwd", ""),
     )
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             _command_for(src),
-            input=json.dumps(envelope),
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_ms / 1000,
             env=env,
         )
+    except OSError as exc:
+        return _exec_failed(result, entry, exc, started), None, started, timeout_ms, cut_by_deadline
+    return result, proc, started, timeout_ms, cut_by_deadline
+
+
+def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict:
+    result, proc, started, timeout_ms, cut_by_deadline = _launch(entry, envelope, deadline)
+    if proc is None:
+        return result
+    return _collect(entry, envelope, result, proc, started, timeout_ms, cut_by_deadline, deadline)
+
+
+def _collect(entry: dict, envelope: dict, result: dict, proc: subprocess.Popen,
+             started: float, timeout_ms: int, cut_by_deadline: bool,
+             deadline: float | None = None) -> dict:
+    try:
+        stdout, stderr = proc.communicate(input=json.dumps(envelope), timeout=timeout_ms / 1000)
     except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         result["error"] = (f"cut at the dispatch deadline after {timeout_ms}ms" if cut_by_deadline
                            else f"timed out after {timeout_ms}ms")
         result["ms"] = timeout_ms
@@ -449,20 +492,13 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
             result["context"] = [f"[nxthooks] {entry['name']}: {result['error']}"]
         return result
     except OSError as exc:
-        result["error"] = f"exec failed: {exc}"
-        result["ms"] = int((time.monotonic() - started) * 1000)
-        if result["fail"] == "closed":
-            result["verdict"] = "block"
-            result["reason"] = f"[{entry['name']}] blocked: {result['error']}"
-        else:
-            result["context"] = [f"[nxthooks] {entry['name']}: {result['error']}"]
-        return result
+        return _exec_failed(result, entry, exc, started)
 
     result["ms"] = int((time.monotonic() - started) * 1000)
     code = proc.returncode
     if code == 0:
         result["verdict"] = "allow"
-        stdout = proc.stdout or ""
+        stdout = stdout or ""
         result["context"] = [
             line[5:].strip() for line in stdout.splitlines() if line.startswith("CTX:")
         ]
@@ -479,7 +515,7 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
                 pass
     elif code == 2:
         result["verdict"] = "block"
-        result["reason"] = (proc.stderr or "").strip() or f"[{entry['name']}] blocked"
+        result["reason"] = (stderr or "").strip() or f"[{entry['name']}] blocked"
         if (result["policy"] == "enforce" and os.environ.get("NXTHOOKS_NXTLOGS") == "1"
                 and (deadline is None or deadline - time.monotonic() >= MIN_HEADROOM_SECONDS)):
             try:
@@ -487,7 +523,7 @@ def run_hook(entry: dict, envelope: dict, deadline: float | None = None) -> dict
             except BaseException:
                 pass
     else:
-        result["error"] = (proc.stderr or proc.stdout or f"exit {code}").strip()
+        result["error"] = (stderr or stdout or f"exit {code}").strip()
         if result["fail"] == "closed":
             result["verdict"] = "block"
             result["reason"] = f"[{entry['name']}] blocked (fail-closed): {result['error'][:400]}"
@@ -509,6 +545,69 @@ def _unrun_guard(entry: dict) -> dict:
             "context": [], "error": "not run: dispatch deadline passed", "ms": 0}
 
 
+def _kill(proc: subprocess.Popen) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_enforce_concurrent(enforce: list[dict], envelope: dict) -> tuple[list[dict], int | None] | None:
+    """Launch every enforce guard together, then collect them in run order.
+
+    Wall time is the slowest guard, not the sum; each guard's timeout runs
+    from launch. Collecting in run order (not finish order) keeps the veto
+    identical to the sequential dispatcher: the first guard in order that
+    blocks is the reported one, later guards are killed and reported as not
+    run, exactly as if sequential execution had never reached them. Returns
+    (results, index of the blocking guard or None), or None when a collector
+    thread cannot start, so the caller falls back to the sequential loop."""
+    launched = [_launch(entry, envelope) for entry in enforce]
+    collectors: list[threading.Thread | None] = []
+    holders: list[dict] = []
+    try:
+        for entry, (result, proc, started, timeout_ms, cut) in zip(enforce, launched):
+            holder: dict = {}
+            holders.append(holder)
+            if proc is None:
+                collectors.append(None)
+                continue
+
+            def collect(entry=entry, result=result, proc=proc, started=started,
+                        timeout_ms=timeout_ms, cut=cut, holder=holder):
+                try:
+                    holder["result"] = _collect(entry, envelope, result, proc, started, timeout_ms, cut)
+                except Exception as exc:  # noqa: BLE001 -- a worker failure is this hook's failure, not the dispatch's
+                    holder["error"] = exc
+
+            thread = threading.Thread(target=collect, daemon=True)
+            thread.start()
+            collectors.append(thread)
+    except RuntimeError:
+        for _, proc, _, _, _ in launched:
+            if proc is not None:
+                _kill(proc)
+        return None
+    results: list[dict] = []
+    for index, (entry, (result, proc, started, _, _)) in enumerate(zip(enforce, launched)):
+        thread = collectors[index]
+        if thread is not None:
+            thread.join()
+            holder = holders[index]
+            result = holder["result"] if "result" in holder else _exec_failed(
+                result, entry, holder["error"], started)
+        results.append(result)
+        if result["verdict"] == "block" and result["policy"] == "enforce":
+            for _, later, _, _, _ in launched[index + 1:]:
+                if later is not None:
+                    _kill(later)
+            for later in collectors[index + 1:]:
+                if later is not None:
+                    later.join(timeout=2)
+            return results, index
+    return results, None
+
+
 def run_hooks(selected: list[dict], envelope: dict, deadline: float | None = None) -> tuple[list[dict], list[str]]:
     """Run the selected hooks, enforce-policy hooks first, and stop at the first enforce veto.
 
@@ -518,18 +617,46 @@ def run_hooks(selected: list[dict], envelope: dict, deadline: float | None = Non
     still hung, read the silence as allow, and the refused write landed.
     `deadline` (monotonic seconds) is the transport's budget: hooks are cut to
     fit it and any hook it leaves no time for is skipped. Returns the results
-    and the names of the hooks that did not run."""
+    and the names of the hooks that did not run.
+
+    Without a deadline, enforce guards run concurrently (see
+    `_run_enforce_concurrent`); advise hooks always run afterwards, in order,
+    and only when no enforce guard vetoed -- an advise hook's side effects
+    (snapshot-save's shadow-repo save) must not happen for a refused call.
+    With a deadline the sequential loop below is kept exactly, so the
+    budget-cut and not-run-refuses semantics pi relies on cannot shift."""
     ordered = _run_order(selected)
+    enforce = [entry for entry in ordered if entry.get("policy", "enforce") == "enforce"]
+    advise = [entry for entry in ordered if entry.get("policy", "enforce") != "enforce"]
     results: list[dict] = []
-    for index, entry in enumerate(ordered):
+    ran_concurrent = False
+    if deadline is None and len(enforce) > 1:
+        concurrent = _run_enforce_concurrent(enforce, envelope)
+        if concurrent is not None:
+            results, blocked_at = concurrent
+            ran_concurrent = True
+            if blocked_at is not None:
+                skipped = [entry["name"] for entry in enforce[blocked_at + 1:]]
+                skipped += [entry["name"] for entry in advise]
+                return results, skipped
+    if not ran_concurrent:
+        for index, entry in enumerate(enforce):
+            if deadline is not None and time.monotonic() >= deadline:
+                rest = enforce[index:]
+                results.extend(_unrun_guard(rest_entry) for rest_entry in rest)
+                skipped = [rest_entry["name"] for rest_entry in rest]
+                skipped += [advise_entry["name"] for advise_entry in advise]
+                return results, skipped
+            result = run_hook(entry, envelope, deadline)
+            results.append(result)
+            if result["verdict"] == "block" and result["policy"] == "enforce":
+                skipped = [rest_entry["name"] for rest_entry in enforce[index + 1:]]
+                skipped += [advise_entry["name"] for advise_entry in advise]
+                return results, skipped
+    for index, entry in enumerate(advise):
         if deadline is not None and time.monotonic() >= deadline:
-            rest = ordered[index:]
-            results.extend(_unrun_guard(entry) for entry in rest if entry.get("policy", "enforce") == "enforce")
-            return results, [entry["name"] for entry in rest]
-        result = run_hook(entry, envelope, deadline)
-        results.append(result)
-        if result["verdict"] == "block" and result["policy"] == "enforce":
-            return results, [rest["name"] for rest in ordered[index + 1:]]
+            return results, [rest_entry["name"] for rest_entry in advise[index:]]
+        results.append(run_hook(entry, envelope, deadline))
     return results, []
 
 
