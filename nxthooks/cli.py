@@ -17,10 +17,21 @@ import json
 import sys
 from pathlib import Path
 
-from . import INSTALLABLE_HARNESSES, __version__, contract
+from . import INSTALLABLE_HARNESSES, __version__
 from . import dispatch as dispatch_mod
-from . import lifecycle
 from .platform import config_dir, data_dir
+
+
+def _lifecycle(name: str):
+    """A lifecycle command resolved at call time: importing lifecycle pulls
+    the projection/delivery tree this CLI's hot path (dispatch, on every tool
+    call) never touches, so it loads only for the commands that run it."""
+    def run(args):
+        from . import lifecycle
+
+        return getattr(lifecycle, name)(args)
+
+    return run
 
 
 class _PrintContract(argparse.Action):
@@ -31,6 +42,8 @@ class _PrintContract(argparse.Action):
                          help="print the host contract as JSON and exit")
 
     def __call__(self, parser, namespace, values, option_string=None):
+        from . import contract
+
         print(json.dumps(contract.describe()))
         parser.exit()
 
@@ -55,28 +68,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-newer", action="store_true",
                    help="keep an installed runtime whose VERSION is newer than "
                         "this package instead of replacing it")
-    p.set_defaults(func=lifecycle.cmd_install)
+    p.set_defaults(func=_lifecycle("cmd_install"))
 
     p = sub.add_parser("refresh-dispatchers", help="refresh installed dispatchers and interpreter marker")
     p.add_argument("--python", type=Path, required=True, help="absolute interpreter path")
     p.add_argument("--dry-run", action="store_true")
-    p.set_defaults(func=lifecycle.cmd_refresh_dispatchers)
+    p.set_defaults(func=_lifecycle("cmd_refresh_dispatchers"))
 
     p = sub.add_parser("uninstall", help="remove NxtHooks wiring and artifacts")
     p.add_argument("--keep-runtime", action="store_true",
                    help=f"leave {data_dir()} in place")
     p.add_argument("--purge-config", action="store_true",
                    help=f"also remove {config_dir()}")
-    p.set_defaults(func=lifecycle.cmd_uninstall)
+    p.set_defaults(func=_lifecycle("cmd_uninstall"))
 
     p = sub.add_parser("verify", help="check every wired path resolves")
-    p.set_defaults(func=lifecycle.cmd_verify)
+    p.set_defaults(func=_lifecycle("cmd_verify"))
 
     p = sub.add_parser("doctor", help="verify + dispatch self-tests")
-    p.set_defaults(func=lifecycle.cmd_doctor)
+    p.set_defaults(func=_lifecycle("cmd_doctor"))
 
     p = sub.add_parser("list", help="show hooks registered in the directory")
-    p.set_defaults(func=lifecycle.cmd_list)
+    p.set_defaults(func=_lifecycle("cmd_list"))
 
     return parser
 
