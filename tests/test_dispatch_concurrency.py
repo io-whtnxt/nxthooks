@@ -8,6 +8,9 @@ must behave exactly as the sequential dispatcher behaved.
 """
 
 import json
+import os
+import signal
+import threading
 import time
 
 from nxthooks import dispatch
@@ -135,3 +138,81 @@ def test_with_a_deadline_two_enforce_hooks_keep_sequential_semantics(tmp_path):
     results, _ = dispatch.run_hooks(hooks, ENVELOPE, deadline=time.monotonic() + 1.5)
     assert "deadline" in results[1]["error"]
     assert dispatch.aggregate(results)["verdict"] == "block"
+
+
+def test_a_collector_thread_failure_collects_inline_without_relaunching(tmp_path, monkeypatch):
+    def counting(name, tail):
+        count = tmp_path / f"{name}.count"
+        return f"open({str(count)!r}, 'a').write('x\\n')\n{tail}"
+
+    hooks = [
+        _hook(tmp_path, "a-guard", counting("a-guard", "sys.stderr.write('first'); sys.exit(2)")),
+        _hook(tmp_path, "b-guard", counting("b-guard", "time.sleep(0.3)")),
+    ]
+
+    def no_threads(self):
+        raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(threading.Thread, "start", no_threads)
+    results, skipped = dispatch.run_hooks(hooks, ENVELOPE)
+    assert (tmp_path / "a-guard.count").read_text() == "x\n"
+    assert (tmp_path / "b-guard.count").read_text() == "x\n"
+    assert dispatch.aggregate(results)["reason"] == "first"
+    assert [r["hook"] for r in results] == ["a-guard"] and skipped == ["b-guard"]
+
+
+def test_a_veto_kills_a_later_guards_grandchild(tmp_path):
+    pid_file = tmp_path / "grandchild.pid"
+    grandchild = (
+        "import subprocess\n"
+        f"child = subprocess.Popen(['sleep', '30'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(30)"
+    )
+    hooks = [
+        _hook(tmp_path, "a-guard", "time.sleep(1.0)\nsys.stderr.write('refused'); sys.exit(2)"),
+        _hook(tmp_path, "b-guard", grandchild, timeout_ms=15000),
+    ]
+    results, skipped = dispatch.run_hooks(hooks, ENVELOPE)
+    assert [r["hook"] for r in results] == ["a-guard"] and skipped == ["b-guard"]
+    pid = int(pid_file.read_text())
+    try:
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError(f"grandchild {pid} still alive after the veto")
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_two_blocking_guards_emit_one_refusal_for_the_first(tmp_path, monkeypatch):
+    monkeypatch.setenv("NXT_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("NXTHOOKS_NXTLOGS", "1")
+    hooks = [
+        _hook(tmp_path, "a-guard", "sys.stderr.write('first'); sys.exit(2)"),
+        _hook(tmp_path, "b-guard", "sys.stderr.write('second'); sys.exit(2)"),
+    ]
+    results, _ = dispatch.run_hooks(hooks, ENVELOPE)
+    assert dispatch.aggregate(results)["reason"] == "first"
+    spool = tmp_path / "logs" / "spool"
+    until = time.monotonic() + 3
+    lines = []
+    while time.monotonic() < until:
+        lines = [line for path in spool.glob("spool-*.jsonl")
+                 for line in path.read_text().splitlines() if line.strip()]
+        if lines:
+            break
+        time.sleep(0.01)
+    time.sleep(0.5)  # settle: a second emission would have landed by now
+    lines = [line for path in spool.glob("spool-*.jsonl")
+             for line in path.read_text().splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert json.loads(lines[0])["hook"] == "a-guard"
